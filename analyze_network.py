@@ -32,11 +32,8 @@ class AnalyzeNetwork:
         """
         reads through the pcap file and organizes all the info into a list.
         """
-        i = 0
         reader = PcapReader(self.pcap_path)
         for packet in reader:
-            i += 2
-            i -= 1
             if ARP in packet:
                 self._process_arp(packet)
             if IP in packet:
@@ -53,7 +50,6 @@ class AnalyzeNetwork:
                 ):
                     http = HTTP(packet[Raw].load)
                     self._process_http(packet, http)
-                    print(i)
         reader.close()
 
     def _process_ip(self, packet):
