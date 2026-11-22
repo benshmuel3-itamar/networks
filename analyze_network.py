@@ -1,15 +1,23 @@
+from http import HTTPMethod
+
 from mac_vendor_lookup import InvalidMacError, MacLookup, VendorNotFoundError
-from scapy.all import ARP, ICMP, IP, Ether, PcapReader
+from scapy.all import ARP, ICMP, IP, TCP, Ether, PcapReader, Raw, load_layer
+from scapy.layers.http import HTTP, HTTPRequest, HTTPResponse
+
+load_layer("http")
 
 
 class AnalyzeNetwork:
     LINUX = "linux or linux based system (android and such)"
     WINDOWS = "windows"
     UNKNOWN = "unknown"
-    needed_keys = ("OS", "MAC", "VENDOR", "IP")
+    needed_keys = ("OS", "MAC", "VENDOR", "IP", "APPS")
+    immutable_keys = ("OS", "MAC", "VENDOR", "IP")
+    mutable_keys = ("APPS",)
     LINUX_PING = bytes(range(16, 56))
     WINDOWS_PING = b"abcdefghijklmnopqrstuvwabcdefghi"
     PINGS = {LINUX_PING: LINUX, WINDOWS_PING: WINDOWS}
+    HTTP_KEYWORDS = tuple(bytes(m.value, encoding="utf-8") for m in HTTPMethod)
 
     def __init__(self, pcap_path):
         """
@@ -22,24 +30,35 @@ class AnalyzeNetwork:
 
     def _scan_pcap(self):
         """
-        reads through the pcap file and orginizes all the info into a list.
+        reads through the pcap file and organizes all the info into a list.
         """
+        i = 0
         reader = PcapReader(self.pcap_path)
         for packet in reader:
+            i += 2
+            i -= 1
             if ARP in packet:
                 self._process_arp(packet)
-            if ICMP in packet:
-                self._process_icmp(packet)
+            if IP in packet:
+                self._process_ip(packet)
+                if ICMP in packet:
+                    self._process_icmp(packet)
+                if (
+                    TCP in packet
+                    and Raw in packet
+                    and (
+                        packet[Raw].load.startswith(AnalyzeNetwork.HTTP_KEYWORDS)
+                        or packet[Raw].load.startswith(b"HTTP")
+                    )
+                ):
+                    http = HTTP(packet[Raw].load)
+                    self._process_http(packet, http)
+                    print(i)
         reader.close()
 
-    def _process_icmp(self, packet):
+    def _process_ip(self, packet):
         # we can not know the MAC addr of either device (because they change on the way)
-        dsrc_phys = {}
-        dsrc_phys["MAC"] = packet[Ether].src
-        dsrc_phys["VENDOR"] = self._get_vendor(dsrc_phys["MAC"])
-        ddst_phys = {}
-        ddst_phys["MAC"] = packet[Ether].dst
-        ddst_phys["VENDOR"] = self._get_vendor(ddst_phys["MAC"])
+        dsrc_phys, ddst_phys = self._process_unrelated_phys(packet)
         dsrc_ip = {}
         dsrc_ip["IP"] = packet[IP].src
         if 108 <= packet[IP].ttl <= 128:
@@ -48,15 +67,44 @@ class AnalyzeNetwork:
             dsrc_ip["OS"] = AnalyzeNetwork.LINUX
         ddst_ip = {}
         ddst_ip["IP"] = packet[IP].dst
+        if packet[IP].ttl in {64, 128}:
+            self._add_multiple_infos(dsrc_phys | dsrc_ip, ddst_phys | ddst_ip)
+        else:
+            self._add_multiple_infos(dsrc_phys, dsrc_ip, ddst_ip, ddst_phys)
+
+    def _process_http(self, packet, http):
+        dsrc_ip = {}
+        dsrc_ip["IP"] = packet[IP].src
+        http.show()
+        if http.haslayer(HTTPResponse):
+            server = http[HTTPResponse].Server.decode("utf-8").split(" ")[1]
+            dsrc_ip["APPS"] = {server}
+        elif http.haslayer(HTTPRequest):
+            user = http[HTTPRequest].User_Agent.decode("utf-8")
+            port = http[HTTPRequest].Host.decode("utf-8").split(":")[1]
+            dsrc_ip["APPS"] = {f"{user} at port {port}"}
+        self._add_info_to_list(dsrc_ip)
+
+    def _process_icmp(self, packet):
+        dsrc_ip = {}
+        dsrc_ip["IP"] = packet[IP].src
+        ddst_ip = {}
+        ddst_ip["IP"] = packet[IP].dst
         if packet[ICMP].load[16:] in AnalyzeNetwork.PINGS:
             if packet[ICMP].type == 8:
                 dsrc_ip["OS"] = AnalyzeNetwork.PINGS[packet[ICMP].load[16:]]
             if packet[ICMP].type == 0:
                 ddst_ip["OS"] = AnalyzeNetwork.PINGS[packet[ICMP].load[16:]]
-        if packet[IP].ttl in {64, 128}:
-            self._add_multiple_infos(dsrc_phys | dsrc_ip, ddst_phys | ddst_ip)
-        else:
-            self._add_multiple_infos(dsrc_phys, dsrc_ip, ddst_ip, ddst_phys)
+        self._add_multiple_infos(ddst_ip, dsrc_ip)
+
+    def _process_unrelated_phys(self, packet):
+        dsrc_phys = {}
+        dsrc_phys["MAC"] = packet[Ether].src
+        dsrc_phys["VENDOR"] = self._get_vendor(dsrc_phys["MAC"])
+        ddst_phys = {}
+        ddst_phys["MAC"] = packet[Ether].dst
+        ddst_phys["VENDOR"] = self._get_vendor(ddst_phys["MAC"])
+        return (dsrc_phys, ddst_phys)
 
     def _add_multiple_infos(self, *args):
         for packet in args:
@@ -112,11 +160,27 @@ class AnalyzeNetwork:
             ):
                 # they are representing the same device
                 for key in packet:
-                    packet[key] = (
-                        new_packet[key]
-                        if new_packet[key] != AnalyzeNetwork.UNKNOWN
-                        else packet[key]
-                    )
+                    if key in self.immutable_keys:
+                        packet[key] = (
+                            new_packet[key]
+                            if new_packet[key] != AnalyzeNetwork.UNKNOWN
+                            else packet[key]
+                        )
+                    else:
+                        old_apps = (
+                            packet[key]
+                            if packet[key] != AnalyzeNetwork.UNKNOWN
+                            else set()
+                        )
+                        new_apps = (
+                            new_packet[key]
+                            if new_packet[key] != AnalyzeNetwork.UNKNOWN
+                            else set()
+                        )
+                        merged_apps = new_apps.union(old_apps)
+                        packet[key] = (
+                            merged_apps if len(merged_apps) != 0 else self.UNKNOWN
+                        )
                 return
         self.info.append(new_packet)
 
